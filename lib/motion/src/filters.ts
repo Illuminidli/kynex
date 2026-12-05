@@ -69,25 +69,53 @@ export class PoseSmoother {
     return v;
   }
 
-  private smoothSet(prefix: string, pts: Point3[], t: number): Point3[] {
-    return pts.map((p, i) => ({
+  private lastT: number | null = null;
+
+  private clearJoint(i: number): void {
+    for (const prefix of ["i", "w"]) {
+      for (const axis of ["x", "y", "z"]) this.filters.delete(`${prefix}${i}${axis}`);
+    }
+  }
+
+  private smoothPoint(prefix: string, i: number, p: Point3, t: number): Point3 {
+    return {
       x: this.f(`${prefix}${i}x`).filter(p.x, t),
       y: this.f(`${prefix}${i}y`).filter(p.y, t),
       z: this.f(`${prefix}${i}z`).filter(p.z, t),
       visibility: p.visibility,
-    }));
+    };
   }
 
   apply(frame: PoseFrame): PoseFrame {
-    return {
-      t: frame.t,
-      aspect: frame.aspect,
-      image: this.smoothSet("i", frame.image, frame.t),
-      world: this.smoothSet("w", frame.world, frame.t),
-    };
+    // A restarted camera, or a long gap with no detections, must not reuse
+    // stale filter state. 500 ms is a recovery guard, not a clinical threshold.
+    if (this.lastT !== null && (frame.t <= this.lastT || frame.t - this.lastT > 500)) this.reset();
+    this.lastT = frame.t;
+    const image: Point3[] = [];
+    const world: Point3[] = [];
+    const usable = (p: Point3 | undefined): p is Point3 =>
+      !!p && Number.isFinite(p.x) && Number.isFinite(p.y) && Number.isFinite(p.z) &&
+      Number.isFinite(p.visibility ?? 1) && (p.visibility ?? 1) >= 0.2;
+    // Match the existing hiddenLandmarks boundary and visibility tolerance.
+    // Inspect raw coordinates BEFORE smoothing; otherwise an off-screen joint
+    // can still appear inside the frame and contaminate the next valid angle.
+    for (let i = 0; i < Math.max(33, frame.image.length, frame.world.length); i++) {
+      const p = frame.image[i];
+      const q = frame.world[i];
+      if (!usable(p) || !usable(q) || p.x <= -0.02 || p.x >= 1.02 || p.y <= -0.02 || p.y >= 1.02) {
+        this.clearJoint(i);
+        image.push({ x: p?.x ?? NaN, y: p?.y ?? NaN, z: p?.z ?? NaN, visibility: 0 });
+        world.push({ x: q?.x ?? NaN, y: q?.y ?? NaN, z: q?.z ?? NaN, visibility: 0 });
+        continue;
+      }
+      image.push(this.smoothPoint("i", i, p, frame.t));
+      world.push(this.smoothPoint("w", i, q, frame.t));
+    }
+    return { t: frame.t, aspect: frame.aspect, image, world };
   }
 
   reset(): void {
     this.filters.clear();
+    this.lastT = null;
   }
 }
