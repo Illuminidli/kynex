@@ -59,11 +59,22 @@ function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number): Pose
 
 export type CameraStatus = "idle" | "loading" | "running" | "error";
 
+/** Local processing telemetry only; no video, coordinates, or patient identifiers. */
+export interface CameraDiagnostics {
+  fps: number;
+  detectedRatio: number;
+  inferenceMs: number;
+  processingMs: number;
+  width: number;
+  height: number;
+}
+
 /** Camera -> pose model -> smoothing -> onFrame, about 30 times a second. */
 export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [status, setStatus] = useState<CameraStatus>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<CameraDiagnostics | null>(null);
   const onFrameRef = useRef(onFrame);
   const stream = useRef<MediaStream | null>(null);
   const raf = useRef<number | null>(null);
@@ -92,6 +103,7 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
       stop();
       const id = run.current;
       setError(null);
+      setDiagnostics(null);
       setStatus("loading");
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
@@ -120,11 +132,33 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
         smoother.current.reset();
         setStatus("running");
         let lastVideoTime = -1;
+        let windowStart = performance.now();
+        let frames = 0, detected = 0, inferenceTotal = 0, processingTotal = 0;
         const tick = () => {
           if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
             lastVideoTime = video.currentTime;
-            const raw = detect(model, video, performance.now());
+            const began = performance.now();
+            const raw = detect(model, video, began);
+            const inferenceDone = performance.now();
             onFrameRef.current(raw ? smoother.current.apply(raw) : null);
+            const done = performance.now();
+            if (id !== run.current) return;
+            frames++;
+            if (raw) detected++;
+            inferenceTotal += inferenceDone - began;
+            processingTotal += done - began;
+            const elapsed = done - windowStart;
+            if (elapsed >= 1000) {
+              setDiagnostics({
+                fps: frames * 1000 / elapsed,
+                detectedRatio: detected / frames,
+                inferenceMs: inferenceTotal / frames,
+                processingMs: processingTotal / frames,
+                width: video.videoWidth, height: video.videoHeight,
+              });
+              frames = detected = inferenceTotal = processingTotal = 0;
+              windowStart = done;
+            }
           }
           raf.current = requestAnimationFrame(tick);
         };
@@ -145,7 +179,7 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
     [stop],
   );
 
-  return { videoRef, status, error, start, stop };
+  return { videoRef, status, error, start, stop, diagnostics };
 }
 
 /* ------------------------------- Drawing -------------------------------- */

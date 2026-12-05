@@ -576,6 +576,15 @@ function CameraRun({ def, item, facing, lang, voiceOn, setVoiceOn, onFinish, onM
           />
         )}
         {level.moved && phase === "live" && <PhoneMoved lang={lang} />}
+        {camera.status === "running" && camera.diagnostics && new URLSearchParams(window.location.search).get("cameraDebug") === "1" && (
+          <div className="pointer-events-none absolute left-2 top-1/3 rounded bg-black/80 p-2 text-xs tabular-nums text-white" aria-label="Camera processing diagnostics">
+            <div>{camera.diagnostics.fps.toFixed(1)} FPS</div>
+            <div>{camera.diagnostics.width} × {camera.diagnostics.height}</div>
+            <div>{lang === "en" ? "Pose detected" : "शरीर की पहचान"}: {(camera.diagnostics.detectedRatio * 100).toFixed(0)}%</div>
+            <div>{lang === "en" ? "Inference" : "मॉडल प्रोसेसिंग"}: {camera.diagnostics.inferenceMs.toFixed(1)} ms</div>
+            <div>{lang === "en" ? "Processing + callback" : "कुल प्रोसेसिंग"}: {camera.diagnostics.processingMs.toFixed(1)} ms</div>
+          </div>
+        )}
         {camera.status === "loading" && <p className="absolute inset-0 grid place-items-center text-white/80">{lang === "en" ? "Starting camera…" : "कैमरा शुरू हो रहा है…"}</p>}
         {camera.error && (
           <div className="absolute inset-0 grid place-items-center p-6 text-center">
