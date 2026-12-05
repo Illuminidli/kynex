@@ -96,6 +96,7 @@ function CameraRun({ def, item, facing, lang, voiceOn, setVoiceOn, onFinish, onM
   // Form fix: the last two seconds of frames, which mistakes were shown in which set, and the pause.
   const recent = useRef<ReplayFrame[]>([]);
   const lastPicture = useRef(-Infinity);
+  const picturePending = useRef(false);
   const faultShown = useRef(new Map<string, number>());
   const formFixOn = useRef(false);
   const [formFix, setFormFix] = useState<{ rule: FaultRule; joints: number[]; frames: ReplayFrame[]; full: boolean } | null>(null);
@@ -303,14 +304,19 @@ function CameraRun({ def, item, facing, lang, voiceOn, setVoiceOn, onFinish, onM
         // Keep a small picture of the camera every ~100 ms for the form-fix replay (the last 2 s only).
         const entry: ReplayFrame = { pose: frame, pic: null };
         pushRecent(recent.current, entry);
-        if (video.videoWidth && now - lastPicture.current >= PICTURE_EVERY_MS) {
+        if (!picturePending.current && video.videoWidth && video.videoHeight &&
+          now - lastPicture.current >= PICTURE_EVERY_MS && typeof createImageBitmap === "function") {
           lastPicture.current = now;
-          const height = Math.round(PICTURE_WIDTH / (frame.aspect || 16 / 9));
+          picturePending.current = true;
+          const height = Math.max(1, Math.round(PICTURE_WIDTH / (frame.aspect || 16 / 9)));
           createImageBitmap(video, { resizeWidth: PICTURE_WIDTH, resizeHeight: height })
             .then((b) => {
-              entry.pic = b;
+              // Keep the latest replay window only; a slow snapshot must not build a backlog.
+              if (finished.current || !recent.current.includes(entry)) b.close();
+              else entry.pic = b;
             })
-            .catch(() => {});
+            .catch(() => {})
+            .finally(() => { picturePending.current = false; });
         }
         const tr = tracker.current;
         // While a form fix is on screen the set is paused: frames are kept, but nothing is counted.
