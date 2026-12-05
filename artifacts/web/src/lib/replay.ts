@@ -47,7 +47,10 @@ export function drawReplay(canvas: HTMLCanvasElement, frames: ReplayFrame[], joi
   // Picture height units: x is multiplied by the frame's aspect ratio (width / height).
   const pt = (f: PoseFrame, j: number) => {
     const p = f.image[j];
-    if (!p) return null;
+    if (!p || !Number.isFinite(p.x) || !Number.isFinite(p.y) ||
+      !Number.isFinite(p.visibility ?? 1) || (p.visibility ?? 1) < 0.3 ||
+      p.x < 0 || p.x > 1 || p.y < 0 || p.y > 1 ||
+      !Number.isFinite(f.aspect) || f.aspect <= 0) return null;
     return { x: (mirror ? 1 - p.x : p.x) * f.aspect, y: p.y };
   };
 
@@ -104,13 +107,15 @@ export function drawReplay(canvas: HTMLCanvasElement, frames: ReplayFrame[], joi
     ctx.globalAlpha = 0.15 + 0.5 * a;
     ctx.lineWidth = 3;
     ctx.beginPath();
-    joints.forEach((j, k) => {
+    let started = false;
+    for (const j of joints) {
       const p = pt(frames[i]!.pose, j);
-      if (!p) return;
+      if (!p) { started = false; continue; }
       const q = map(p);
-      if (k === 0) ctx.moveTo(q.x, q.y);
+      if (!started) ctx.moveTo(q.x, q.y);
       else ctx.lineTo(q.x, q.y);
-    });
+      started = true;
+    }
     ctx.stroke();
   }
   ctx.globalAlpha = 1;
@@ -122,7 +127,7 @@ export function drawReplay(canvas: HTMLCanvasElement, frames: ReplayFrame[], joi
   let started = false;
   for (const j of joints) {
     const p = pt(cur, j);
-    if (!p) continue;
+    if (!p) { started = false; continue; }
     const q = map(p);
     if (!started) {
       ctx.moveTo(q.x, q.y);

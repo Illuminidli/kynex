@@ -1,5 +1,5 @@
 import type { PoseLandmarker } from "@mediapipe/tasks-vision";
-import { PoseSmoother, SKELETON, type PlacementBox, type PoseFrame } from "@kynex/motion";
+import { PoseSmoother, PoseSubjectGuard, SKELETON, type PlacementBox, type PoseFrame } from "@kynex/motion";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /* ------------------------------ Pose model ------------------------------ */
@@ -18,7 +18,7 @@ function loadLandmarker(): Promise<PoseLandmarker> {
       PoseLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: "/models/pose_landmarker_full.task", delegate },
         runningMode: "VIDEO",
-        numPoses: 1,
+        numPoses: 2,
         minPoseDetectionConfidence: 0.5,
         minPosePresenceConfidence: 0.5,
         minTrackingConfidence: 0.5,
@@ -35,22 +35,25 @@ function loadLandmarker(): Promise<PoseLandmarker> {
 
 let lastTs = 0;
 
-function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number): PoseFrame | null {
+function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number, subject: PoseSubjectGuard): PoseFrame | null {
   const ts = Math.max(performance.now(), lastTs + 1); // MediaPipe needs strictly increasing times
   lastTs = ts;
   let frame: PoseFrame | null = null;
   const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
   model.detectForVideo(video, ts, (res) => {
-    const image = res.landmarks[0];
-    const world = res.worldLandmarks[0];
-    if (!image || !world) return;
     // Copy: the result is only valid inside this callback.
-    frame = {
-      t,
-      aspect,
-      image: image.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
-      world: world.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
-    };
+    const candidates: PoseFrame[] = [];
+    for (let i = 0; i < res.landmarks.length; i++) {
+      const image = res.landmarks[i];
+      const world = res.worldLandmarks[i];
+      if (!image || !world) continue;
+      candidates.push({
+        t, aspect,
+        image: image.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
+        world: world.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
+      });
+    }
+    frame = subject.select(candidates);
   });
   return frame;
 }
@@ -59,11 +62,23 @@ function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number): Pose
 
 export type CameraStatus = "idle" | "loading" | "running" | "error";
 
+/** Local processing telemetry only; no video, coordinates, or patient identifiers. */
+export interface CameraDiagnostics {
+  fps: number;
+  detectedRatio: number;
+  inferenceMs: number;
+  processingMs: number;
+  width: number;
+  height: number;
+}
+
+
 /** Camera -> pose model -> smoothing -> onFrame, about 30 times a second. */
 export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [status, setStatus] = useState<CameraStatus>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<CameraDiagnostics | null>(null);
   const onFrameRef = useRef(onFrame);
   const stream = useRef<MediaStream | null>(null);
   const raf = useRef<number | null>(null);
@@ -92,6 +107,7 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
       stop();
       const id = run.current;
       setError(null);
+      setDiagnostics(null);
       setStatus("loading");
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
@@ -103,15 +119,31 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
             // 4:3 uses the whole sensor (16:9 crops the top and bottom off), so more of the body fits (approved 3 Dec).
             video: { facingMode, aspectRatio: { ideal: 4 / 3 }, width: { ideal: 1280 }, height: { ideal: 960 }, frameRate: { ideal: 30 } },
             audio: false,
+          }).then((media) => {
+            // Claim the stream immediately, even while the model is still loading.
+            // A failed model load, stop or newer start must not leak a late camera stream.
+            if (id !== run.current) {
+              media.getTracks().forEach((track) => track.stop());
+              return null;
+            }
+            stream.current = media;
+            return media;
           }),
         ]);
-        if (id !== run.current || !videoRef.current) {
-          media.getTracks().forEach((t) => t.stop());
+        if (id !== run.current || !media) return;
+        if (!videoRef.current) {
+          stop();
           return;
         }
-        stream.current = media;
         await widestZoom(media);
+        // Zoom constraints are asynchronous; an older start must not attach its
+        // stopped stream to the video element owned by a newer session.
+        if (id !== run.current) return;
         const video = videoRef.current;
+        if (!video) {
+          stop();
+          return;
+        }
         video.srcObject = media;
         video.muted = true;
         video.playsInline = true;
@@ -119,14 +151,48 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
         if (id !== run.current) return;
         smoother.current.reset();
         setStatus("running");
+        const subject = new PoseSubjectGuard();
         let lastVideoTime = -1;
+        let windowStart = performance.now();
+        let frames = 0, detected = 0, inferenceTotal = 0, processingTotal = 0;
         const tick = () => {
-          if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
-            lastVideoTime = video.currentTime;
-            const raw = detect(model, video, performance.now());
-            onFrameRef.current(raw ? smoother.current.apply(raw) : null);
+          if (id !== run.current) return;
+          try {
+            if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+              lastVideoTime = video.currentTime;
+              const began = performance.now();
+              const raw = detect(model, video, began, subject);
+              const inferenceDone = performance.now();
+              onFrameRef.current(raw ? smoother.current.apply(raw) : null);
+              const done = performance.now();
+              if (id !== run.current) return;
+              frames++;
+              if (raw) detected++;
+              inferenceTotal += inferenceDone - began;
+              processingTotal += done - began;
+              const elapsed = done - windowStart;
+              if (elapsed >= 1000) {
+                setDiagnostics({
+                  fps: frames * 1000 / elapsed,
+                  detectedRatio: detected / frames,
+                  inferenceMs: inferenceTotal / frames,
+                  processingMs: processingTotal / frames,
+                  width: video.videoWidth, height: video.videoHeight,
+                });
+                frames = detected = inferenceTotal = processingTotal = 0;
+                windowStart = done;
+              }
+            }
+            // onFrame can synchronously stop or restart the session.
+            if (id === run.current) raf.current = requestAnimationFrame(tick);
+          } catch (e) {
+            // Inference errors happen outside the start() promise. Stop the
+            // stream and report an error instead of leaving a frozen camera.
+            if (id !== run.current) return;
+            stop();
+            setError(e instanceof Error ? e.message : "Camera tracking stopped unexpectedly. Please restart the camera.");
+            setStatus("error");
           }
-          raf.current = requestAnimationFrame(tick);
         };
         raf.current = requestAnimationFrame(tick);
       } catch (e) {
@@ -145,7 +211,7 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
     [stop],
   );
 
-  return { videoRef, status, error, start, stop };
+  return { videoRef, status, error, start, stop, diagnostics };
 }
 
 /* ------------------------------- Drawing -------------------------------- */
