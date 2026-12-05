@@ -1,5 +1,5 @@
 import type { PoseLandmarker } from "@mediapipe/tasks-vision";
-import { PoseSmoother, SKELETON, type PlacementBox, type PoseFrame } from "@kynex/motion";
+import { PoseSmoother, PoseSubjectGuard, SKELETON, type PlacementBox, type PoseFrame } from "@kynex/motion";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 /* ------------------------------ Pose model ------------------------------ */
@@ -18,7 +18,7 @@ function loadLandmarker(): Promise<PoseLandmarker> {
       PoseLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: "/models/pose_landmarker_full.task", delegate },
         runningMode: "VIDEO",
-        numPoses: 1,
+        numPoses: 2,
         minPoseDetectionConfidence: 0.5,
         minPosePresenceConfidence: 0.5,
         minTrackingConfidence: 0.5,
@@ -35,22 +35,25 @@ function loadLandmarker(): Promise<PoseLandmarker> {
 
 let lastTs = 0;
 
-function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number): PoseFrame | null {
+function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number, subject: PoseSubjectGuard): PoseFrame | null {
   const ts = Math.max(performance.now(), lastTs + 1); // MediaPipe needs strictly increasing times
   lastTs = ts;
   let frame: PoseFrame | null = null;
   const aspect = video.videoWidth && video.videoHeight ? video.videoWidth / video.videoHeight : 16 / 9;
   model.detectForVideo(video, ts, (res) => {
-    const image = res.landmarks[0];
-    const world = res.worldLandmarks[0];
-    if (!image || !world) return;
     // Copy: the result is only valid inside this callback.
-    frame = {
-      t,
-      aspect,
-      image: image.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
-      world: world.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
-    };
+    const candidates: PoseFrame[] = [];
+    for (let i = 0; i < res.landmarks.length; i++) {
+      const image = res.landmarks[i];
+      const world = res.worldLandmarks[i];
+      if (!image || !world) continue;
+      candidates.push({
+        t, aspect,
+        image: image.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
+        world: world.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
+      });
+    }
+    frame = subject.select(candidates);
   });
   return frame;
 }
@@ -119,11 +122,12 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
         if (id !== run.current) return;
         smoother.current.reset();
         setStatus("running");
+        const subject = new PoseSubjectGuard();
         let lastVideoTime = -1;
         const tick = () => {
           if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
             lastVideoTime = video.currentTime;
-            const raw = detect(model, video, performance.now());
+            const raw = detect(model, video, performance.now(), subject);
             onFrameRef.current(raw ? smoother.current.apply(raw) : null);
           }
           raf.current = requestAnimationFrame(tick);
