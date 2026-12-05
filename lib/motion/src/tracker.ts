@@ -166,7 +166,8 @@ export function inBox(f: PoseFrame, position: Position, slack = 0, framing: Fram
   const b = boxFor(position);
   return (framing === "upper" ? UPPER_POINTS : BOX_POINTS[position]).every((i) => {
     const p = f.image[i];
-    return !!p && p.x >= b.x0 - slack && p.x <= b.x1 + slack && p.y >= b.y0 - slack && p.y <= b.y1 + slack;
+    return !!p && Number.isFinite(p.visibility ?? 1) && (p.visibility ?? 1) >= 0.2 &&
+      p.x >= b.x0 - slack && p.x <= b.x1 + slack && p.y >= b.y0 - slack && p.y <= b.y1 + slack;
   });
 }
 
@@ -516,7 +517,12 @@ export class ExerciseTracker {
   private stepPlacement(f: PoseFrame, events: TrackerEvent[]): boolean {
     const pos = this.def.position;
     if (!this.placed) {
-      if (inBox(f, pos, 0, this.opts.framing) && inStartPosition(f, pos)) {
+      // The body box alone does not include all exercise joints (e.g. wrists).
+      // Require the joints for the selected side(s) before declaring setup ready.
+      const required = [...new Set(this.machines.flatMap(m => this.def.required(this.sideFor(m, f))))];
+      const ready = hiddenLandmarks(f, required).length === 0 &&
+        visibility(f, required) >= this.opts.minVisibility;
+      if (ready && inBox(f, pos, 0, this.opts.framing) && inStartPosition(f, pos)) {
         this.placeSince ??= f.t;
         if (f.t - this.placeSince >= PLACE_IN_MS) {
           this.placed = true;
