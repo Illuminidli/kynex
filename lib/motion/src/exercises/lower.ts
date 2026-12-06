@@ -3,6 +3,7 @@ import { LM, otherSide } from "../landmarks.ts";
 import type { ExerciseDefinition, PoseFrame } from "../types.ts";
 import {
   joint,
+  jointImage,
   kneeBent,
   leaningBack,
   leaningForward,
@@ -71,7 +72,9 @@ export const squat: ExerciseDefinition = {
     unit: "deg",
     compute: (f) => mean(joint(f, "left", "Hip", "Knee", "Ankle"), joint(f, "right", "Hip", "Knee", "Ankle")),
   },
-  reps: { rest: 168, target: 100, minRepMs: 900 },
+  // restAdapt: a straight standing knee read 142-157 deg in 3D on real front-view squat videos
+  // (Mendeley CC BY 4.0, CDC public domain), so without it reps stopped being counted (see RepRule).
+  reps: { rest: 168, target: 100, minRepMs: 900, restAdapt: 20 },
   faults: [
     {
       id: "knee-valgus",
@@ -183,7 +186,7 @@ export const hipExtension: ExerciseDefinition = {
     compute: (f, s) => segmentForward(f, LM[`${s}Knee`], LM[`${s}Hip`]),
   },
   reps: { rest: 2, target: 18, minRepMs: 700 },
-  faults: [leaningForward(15), kneeBent(150)],
+  faults: [leaningForward(15), kneeBent(150, "image")],
   dose: { sets: 2, reps: 10, restSeconds: 45 },
   reference: { value: 20, note: "Typical adult hip extension 10-30 degrees" },
   calibration: "draft",
@@ -274,7 +277,7 @@ export const calfRaise: ExerciseDefinition = {
     },
   },
   reps: { rest: 0, target: 5, holdMs: 500, minRepMs: 700 },
-  faults: [kneeBent(160)],
+  faults: [kneeBent(160, "image")],
   dose: { sets: 2, reps: 15, restSeconds: 45 },
   calibration: "draft",
 };
@@ -297,7 +300,7 @@ export const seatedKneeExtension: ExerciseDefinition = {
   ],
   precautions: [t("Move within a comfortable range.", "आरामदायक सीमा में चलिए।")],
   required: req("Shoulder", "Hip", "Knee", "Ankle"),
-  metric: { label: "Knee extension", unit: "deg", compute: (f, s) => joint(f, s, "Hip", "Knee", "Ankle") },
+  metric: { label: "Knee extension", unit: "deg", compute: (f, s) => jointImage(f, s, "Hip", "Knee", "Ankle") },
   reps: { rest: 100, target: 165, holdMs: 1500, minRepMs: 1000 },
   faults: [leaningBack(15)],
   dose: { sets: 2, reps: 10, restSeconds: 45 },

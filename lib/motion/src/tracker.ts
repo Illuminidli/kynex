@@ -166,7 +166,11 @@ export function inBox(f: PoseFrame, position: Position, slack = 0, framing: Fram
   const b = boxFor(position);
   return (framing === "upper" ? UPPER_POINTS : BOX_POINTS[position]).every((i) => {
     const p = f.image[i];
-    return !!p && p.x >= b.x0 - slack && p.x <= b.x1 + slack && p.y >= b.y0 - slack && p.y <= b.y1 + slack;
+    // Placement is positional only. Whether a joint is reliable enough to MEASURE is decided by the
+    // visibility gate (with its grace period); repeating a visibility test here made setup and
+    // in-set placement fail on flickery ankles/wrists that never feed a measurement.
+    return !!p && Number.isFinite(p.x) && Number.isFinite(p.y) &&
+      p.x >= b.x0 - slack && p.x <= b.x1 + slack && p.y >= b.y0 - slack && p.y <= b.y1 + slack;
   });
 }
 
@@ -193,6 +197,14 @@ const SIDE_MIN_TURN = 35;
 const FRONT_MAX_TURN = 55;
 /** How long the wrong orientation must persist before tracking pauses (avoids flicker). */
 const VIEW_DEBOUNCE_MS = 700;
+/**
+ * During a rep the wrong orientation must persist this long. The turn estimate comes from MediaPipe's
+ * depth of the hips, and the movement itself can swing it: on a real seated knee-extension video every
+ * leg extension dropped the estimated turn from ~38 to ~22 deg (no body rotation; median turn 25 / 50 /
+ * 31 deg on the full / lite / heavy model for the same video), pausing tracking mid-rep at the top.
+ * A real turn away from the camera still pauses tracking, after the rep.
+ */
+const VIEW_DEBOUNCE_ACTIVE_MS = 3000;
 
 export const PARTIAL_CUE: LocalisedText = {
   en: "Good. Try to go a little further next time.",
@@ -215,6 +227,13 @@ const FAULT_DEBOUNCE_MS = 400;
  */
 const PEAK_WINDOW = 0.08;
 const FAULT_REP_SHARE = 0.4;
+/** RepRule.restAdapt: a resting position = the metric stays within REST_STEADY units for REST_STEADY_MS. */
+const REST_STEADY_MS = 1000;
+const REST_STEADY = 8;
+/** Gap kept between the (shifted) start and return thresholds, progress units. */
+const REST_HYSTERESIS = 0.1;
+/** RepRule.restAdapt: going back down by this much (progress) after a top near rest ends the rep there. */
+const REST_REVERSAL = 0.2;
 /** Joints may drop out for this long (and this many frames) before tracking says it can't see them. */
 const HIDDEN_GRACE_MS = 350;
 const HIDDEN_GRACE_FRAMES = 8;
@@ -260,6 +279,13 @@ class SideMachine {
   holdBest = NaN;
   holdDoneThisSegment = false;
   best = NaN;
+  /** Learned resting progress (RepRule.restAdapt): 0 = rests at the definition's `rest`. */
+  restP = 0;
+  /** Recent progress samples, for detecting a steady resting position. */
+  recentP: { t: number; p: number }[] = [];
+  /** Lowest progress since the bottom of the current rep, and when (turning-point detection). */
+  troughP = Infinity;
+  troughT = 0;
   readonly side: Side;
 
   constructor(side: Side) {
@@ -275,6 +301,8 @@ class SideMachine {
     this.faultMs.clear();
     this.peakFaults.clear();
     this.secondary.clear();
+    this.troughP = Infinity;
+    this.troughT = 0;
   }
 
   /** Faults active right now (past the persistence gate). */
@@ -346,6 +374,8 @@ export class ExerciseTracker {
   private outSince: number | null = null;
   private hiddenSince: number | null = null;
   private hiddenFrames = 0;
+  private lastUsableT: number | null = null;
+  private interrupted = false;
 
   constructor(def: ExerciseDefinition, options: TrackerOptions = {}) {
     this.def = def;
@@ -358,6 +388,7 @@ export class ExerciseTracker {
           partial: 0.5,
           minRepMs: 500,
           holdMs: 0,
+          restAdapt: 0,
           ...def.reps,
           ...options.overrides?.reps,
         }
@@ -371,11 +402,19 @@ export class ExerciseTracker {
     }
   }
 
+  /**
+   * Unilateral exercises measure one side. Until the first rep or hold starts, the side follows
+   * the near side every frame (nothing measured is lost: no rep is under way); it is locked when
+   * the first rep or hold begins, i.e. when the person is in the exercise position.
+   * Locking on the very first frame picked the side from whatever the camera saw first, usually
+   * a close-up while the phone is set down; locking at the first measured frame still caught the
+   * person facing the camera before turning side-on. On a real side-view recording both locked
+   * the far, hidden arm for the whole session (0-1 of 7 reps counted).
+   */
   private ensureMachines(f: PoseFrame): void {
-    if (this.machines.length) return;
+    if (this.machines.length && (this.lockedSide !== null || this.def.laterality !== "unilateral")) return;
     const side = this.lockedSide ?? nearSide(f);
-    if (this.def.laterality === "unilateral") this.lockedSide = side;
-    this.machines = [new SideMachine(side)];
+    if (this.machines[0]?.side !== side) this.machines = [new SideMachine(side)];
   }
 
   /** For bilateral exercises viewed from the side, follow the near side each frame. */
@@ -384,16 +423,57 @@ export class ExerciseTracker {
     return m.side;
   }
 
+  /** Do not bridge an unobserved movement, hold or calibration interval. */
+  private interruptMeasurement(): void {
+    this.interrupted = true;
+    for (const m of this.machines) {
+      m.atPeakSince = null;
+      m.value = null;
+      m.faults.clear();
+    }
+    if (!this.baselineDone) {
+      this.baselineStart = null;
+      this.baselineSamples.clear();
+    }
+  }
+
+  /**
+   * After an unobserved interval, drop the rep or hold that was under way only if the interval
+   * was long enough to hide a whole one. A rep can't complete faster than `minRepMs`, so a
+   * shorter gap (a few missed detections at 12-30 fps) cannot hide a rep and must not erase the
+   * one being tracked; holds keep their own `HOLD_DROPOUT_MS` rule.
+   */
+  private unobservedLimitMs(): number {
+    return this.repRule ? Math.max(this.repRule.minRepMs, HOLD_DROPOUT_MS) : HOLD_DROPOUT_MS;
+  }
+
+  private recoverMeasurement(t: number): void {
+    if (this.lastUsableT !== null && (t <= this.lastUsableT || t - this.lastUsableT > this.unobservedLimitMs())) {
+      this.interruptMeasurement();
+      for (const m of this.machines) {
+        m.phase = "rest";
+        m.resetRep();
+        m.holdStart = null;
+        m.holdAccMs = 0;
+        m.holdDoneThisSegment = false;
+        m.restMeasures.clear();
+        m.progress = 0;
+      }
+    }
+  }
+
   update(f: PoseFrame): TrackerEvent[] {
     const events: TrackerEvent[] = [];
     if (this.firstT === null) this.firstT = f.t;
-    const dt = this.frames > 0 ? Math.min(f.t - this.lastT, 200) : 0;
+    let dt = this.frames > 0 ? Math.max(0, Math.min(f.t - this.lastT, 200)) : 0;
+    this.recoverMeasurement(f.t);
     this.lastT = f.t;
     this.frames++;
     this.ensureMachines(f);
 
     // Placement gate: whole body in the box, in the starting position.
     if (this.opts.placement && !this.stepPlacement(f, events)) {
+      this.interruptMeasurement();
       this.status = "placing";
       return events;
     }
@@ -407,7 +487,10 @@ export class ExerciseTracker {
     this.missing = hiddenLandmarks(f, [...req]);
     const seenNow = vis >= this.opts.minVisibility && this.missing.length === 0;
     // Persistence gate: a joint that drops out for a few frames doesn't stop tracking or trigger
-    // "I can't see your ..."; those frames are skipped quietly.
+    // "I can't see your ..."; those frames are skipped quietly. Skipped frames are never measured
+    // and add no hold/active time (dt is zeroed on the next seen frame), but the calibration,
+    // rep and peak state carry on: clearing them on every flicker made calibration and reps
+    // restart endlessly on real cameras.
     let visible = seenNow;
     if (seenNow) {
       this.hiddenSince = null;
@@ -415,13 +498,19 @@ export class ExerciseTracker {
     } else if (this.wasVisible) {
       this.hiddenSince ??= f.t;
       this.hiddenFrames++;
-      if (f.t - this.hiddenSince < HIDDEN_GRACE_MS || this.hiddenFrames < HIDDEN_GRACE_FRAMES) return events;
+      if (f.t - this.hiddenSince < HIDDEN_GRACE_MS || this.hiddenFrames < HIDDEN_GRACE_FRAMES) {
+        this.interrupted = true;
+        // Not measured now; a peak dwell must be observed, so it restarts.
+        for (const m of this.machines) { m.value = null; m.atPeakSince = null; }
+        return events;
+      }
     }
     if (visible !== this.wasVisible) {
       events.push({ type: "visibility", ok: visible, missing: this.missing });
       this.wasVisible = visible;
     }
     if (!visible) {
+      this.interruptMeasurement();
       this.status = "not-visible";
       return events;
     }
@@ -438,7 +527,9 @@ export class ExerciseTracker {
         this.wrongViewSince = null;
         if (this.rightViewSince === null) this.rightViewSince = f.t;
       }
-      if (!this.wrongView && this.wrongViewSince !== null && f.t - this.wrongViewSince >= VIEW_DEBOUNCE_MS) {
+      const midRep = this.machines.some((m) => m.phase === "active");
+      const debounce = midRep ? VIEW_DEBOUNCE_ACTIVE_MS : VIEW_DEBOUNCE_MS;
+      if (!this.wrongView && this.wrongViewSince !== null && f.t - this.wrongViewSince >= debounce) {
         this.wrongView = true;
         events.push({ type: "view", ok: false, want: this.def.view });
       } else if (this.wrongView && this.rightViewSince !== null && f.t - this.rightViewSince >= VIEW_DEBOUNCE_MS / 2) {
@@ -447,9 +538,17 @@ export class ExerciseTracker {
       }
     }
     if (this.wrongView) {
+      this.interruptMeasurement();
       this.status = "wrong-view";
       return events;
     }
+
+    if (this.interrupted) {
+      dt = 0;
+      for (const m of this.machines) if (m.holdStart !== null) m.lastInZone = f.t;
+    }
+    this.interrupted = false;
+    this.lastUsableT = f.t;
 
     // Neutral baseline capture.
     if (!this.baselineDone) {
@@ -508,6 +607,7 @@ export class ExerciseTracker {
       }
     }
     if (anyActive || anyHolding) this.activeMs += dt;
+    if ((anyActive || anyHolding) && this.def.laterality === "unilateral") this.lockedSide ??= this.machines[0]!.side;
     this.status = anyHolding ? "holding" : anyActive ? "active" : "ready";
     return events;
   }
@@ -633,13 +733,39 @@ export class ExerciseTracker {
     return (v - r.rest) / span;
   }
 
+  /**
+   * RepRule.restAdapt. Some metrics never read their nominal resting value for some people or pose
+   * models: on real front-view squat videos a visibly straight standing knee read 142-157 deg in 3D
+   * (rest 168), so the rep never "returned" and later reps were not counted at all. When the metric
+   * holds still near the top (1 s within 8 units, no further than restAdapt from `rest`), that value
+   * becomes the person's resting value for the start/return thresholds. A steadier, more extended
+   * rest moves it back. Depth targets are untouched.
+   */
+  private learnRest(m: SideMachine, t: number, p: number): void {
+    const r = this.repRule!;
+    const span = Math.abs(r.target - r.rest);
+    if (!r.restAdapt || span === 0) return;
+    const buf = m.recentP;
+    buf.push({ t, p });
+    while (buf.length && buf[0]!.t < t - REST_STEADY_MS) buf.shift();
+    if (t - buf[0]!.t < REST_STEADY_MS * 0.9) return;
+    let lo = Infinity, hi = -Infinity, sum = 0;
+    for (const x of buf) { lo = Math.min(lo, x.p); hi = Math.max(hi, x.p); sum += x.p; }
+    const maxP = r.restAdapt / span;
+    if ((hi - lo) * span > REST_STEADY || hi > r.exit + maxP) return;
+    m.restP = Math.max(0, Math.min(maxP, sum / buf.length));
+  }
+
   private stepReps(m: SideMachine, t: number, events: TrackerEvent[]): void {
     const r = this.repRule!;
     const v = m.value!;
     const p = this.progressOf(v);
     m.progress = p;
+    this.learnRest(m, t, p);
+    const exitP = r.exit + m.restP;
+    const enterP = Math.max(r.enter, exitP + REST_HYSTERESIS);
     if (m.phase === "rest") {
-      if (p >= r.enter) {
+      if (p >= enterP) {
         m.phase = "active";
         m.startT = t;
         m.resetRep();
@@ -659,43 +785,64 @@ export class ExerciseTracker {
       } else {
         m.atPeakSince = null;
       }
-      if (p <= r.exit) {
-        m.phase = "rest";
-        const dur = t - m.startT;
-        if (dur >= r.minRepMs && m.peakP >= r.partial) {
-          const reachedFull = m.peakP >= r.full;
-          const heldEnough = m.heldMs >= r.holdMs;
-          // Judged once per rep: a fault at the top of the movement, or for a large share of the rep,
-          // means the rep is not counted ("not complete", do it again). Brief wobbles on the way don't.
-          const repFaults = new Set<string>();
-          for (const id of m.faultsInRep) {
-            if (m.peakFaults.has(id) || (m.faultMs.get(id) ?? 0) >= FAULT_REP_SHARE * dur) repFaults.add(id);
-          }
-          const faulty = repFaults.size > 0;
-          const full = reachedFull && heldEnough && !faulty;
-          const secondary: Record<string, number> = {};
-          for (const [k, acc] of m.secondary) if (Number.isFinite(acc.value)) secondary[k] = acc.value;
-          const rep: RepRecord = {
-            index: this.reps.length + 1,
-            side: this.def.laterality === "bilateral" ? null : m.side,
-            startMs: m.startT,
-            endMs: t,
-            peak: m.peakV,
-            progress: m.peakP,
-            full,
-            heldMs: m.heldMs,
-            faults: [...repFaults],
-            quality: qualityOf(repFaults, this.def.faults, full),
-            secondary,
-          };
-          this.reps.push(rep);
-          if (this.isBetter(m.peakV, m.best)) m.best = m.peakV;
-          if (full) events.push({ type: "rep", rep });
-          else events.push({ type: "partial", rep, cue: reachedFull && !faulty ? HOLD_CUE : PARTIAL_CUE });
+      if (r.restAdapt && m.peakP >= r.partial) {
+        // Continuous reps without a pause at the top: the person came back up to a top within the
+        // restAdapt band and is going down again, so that top ended the rep and starts the next.
+        const maxP = r.restAdapt / Math.abs(r.target - r.rest);
+        if (p < m.troughP) { m.troughP = p; m.troughT = t; }
+        if (m.troughP <= r.exit + maxP && p >= m.troughP + REST_REVERSAL) {
+          const top = m.troughT;
+          this.closeRep(m, top, events);
+          m.phase = "active";
+          m.startT = top;
+          m.peakP = p;
+          m.peakV = v;
+          return;
         }
-        m.resetRep();
+      }
+      if (p <= exitP) {
+        this.closeRep(m, t, events);
+        m.phase = "rest";
       }
     }
+  }
+
+  /** Ends the current rep at `t`: records it (full / partial) if it was long and deep enough. */
+  private closeRep(m: SideMachine, t: number, events: TrackerEvent[]): void {
+    const r = this.repRule!;
+    const dur = t - m.startT;
+    if (dur >= r.minRepMs && m.peakP >= r.partial) {
+      const reachedFull = m.peakP >= r.full;
+      const heldEnough = m.heldMs >= r.holdMs;
+      // Judged once per rep: a fault at the top of the movement, or for a large share of the rep,
+      // means the rep is not counted ("not complete", do it again). Brief wobbles on the way don't.
+      const repFaults = new Set<string>();
+      for (const id of m.faultsInRep) {
+        if (m.peakFaults.has(id) || (m.faultMs.get(id) ?? 0) >= FAULT_REP_SHARE * dur) repFaults.add(id);
+      }
+      const faulty = repFaults.size > 0;
+      const full = reachedFull && heldEnough && !faulty;
+      const secondary: Record<string, number> = {};
+      for (const [k, acc] of m.secondary) if (Number.isFinite(acc.value)) secondary[k] = acc.value;
+      const rep: RepRecord = {
+        index: this.reps.length + 1,
+        side: this.def.laterality === "bilateral" ? null : m.side,
+        startMs: m.startT,
+        endMs: t,
+        peak: m.peakV,
+        progress: m.peakP,
+        full,
+        heldMs: m.heldMs,
+        faults: [...repFaults],
+        quality: qualityOf(repFaults, this.def.faults, full),
+        secondary,
+      };
+      this.reps.push(rep);
+      if (this.isBetter(m.peakV, m.best)) m.best = m.peakV;
+      if (full) events.push({ type: "rep", rep });
+      else events.push({ type: "partial", rep, cue: reachedFull && !faulty ? HOLD_CUE : PARTIAL_CUE });
+    }
+    m.resetRep();
   }
 
   /** Larger progress = better, regardless of whether the metric rises or falls. */

@@ -1,7 +1,7 @@
 import { facing, img, imgToCm, mid2, tilt, wld, wrap, yaw } from "../geometry.ts";
 import { LM } from "../landmarks.ts";
 import type { ExerciseDefinition, PoseFrame } from "../types.ts";
-import { armElevation, elbowBent, joint, leaningBack, req, reqBoth, t, trunkSideLean } from "./helpers.ts";
+import { armElevation, armElevationImage, elbowBent, joint, leaningBack, req, reqBoth, t, trunkSideLean } from "./helpers.ts";
 
 const earsYaw = (f: PoseFrame) => yaw(wld(f, LM.leftEar), wld(f, LM.rightEar));
 const shouldersYaw = (f: PoseFrame) => yaw(wld(f, LM.leftShoulder), wld(f, LM.rightShoulder));
@@ -183,9 +183,9 @@ export const shoulderFlexion: ExerciseDefinition = {
   ],
   precautions: [t("Stop before any sharp pain in the shoulder.", "कंधे में तेज़ दर्द से पहले रुक जाइए।")],
   required: (s) => [LM[`${s}Shoulder`], LM[`${s}Elbow`], LM[`${s}Wrist`], LM[`${s}Hip`]],
-  metric: { label: "Shoulder flexion", unit: "deg", compute: (f, s) => armElevation(f, s) },
+  metric: { label: "Shoulder flexion", unit: "deg", compute: (f, s) => armElevationImage(f, s) },
   reps: { rest: 30, target: 150 },
-  faults: [elbowBent(140), leaningBack(12)],
+  faults: [elbowBent(140, "image"), leaningBack(12)],
   dose: { sets: 2, reps: 10, restSeconds: 45 },
   reference: { value: 180, note: "Typical adult shoulder flexion 160-180 degrees" },
   calibration: "draft",
@@ -209,9 +209,11 @@ export const shoulderAbduction: ExerciseDefinition = {
   ],
   precautions: [t("Avoid shrugging; stop if there is a painful catch.", "कंधे उचकाइए मत; अटकने वाला दर्द हो तो रुकिए।")],
   required: reqBoth("Shoulder", "Elbow", "Wrist", "Hip"),
-  metric: { label: "Shoulder abduction", unit: "deg", compute: (f, s) => armElevation(f, s) },
+  // Front view: abduction moves in the coronal plane = image plane. On a real recording the per-rep
+  // peak spread across pose models was 14.3 deg in 3D vs 3.4 deg in the image plane.
+  metric: { label: "Shoulder abduction", unit: "deg", compute: (f, s) => armElevationImage(f, s) },
   reps: { rest: 30, target: 150 },
-  faults: [elbowBent(140), trunkSideLean(10)],
+  faults: [elbowBent(140, "image"), trunkSideLean(10)],
   dose: { sets: 2, reps: 10, restSeconds: 45 },
   reference: { value: 180, note: "Typical adult shoulder abduction 170-180 degrees" },
   calibration: "draft",

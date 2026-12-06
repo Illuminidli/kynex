@@ -18,6 +18,9 @@ function loadLandmarker(): Promise<PoseLandmarker> {
       PoseLandmarker.createFromOptions(fileset, {
         baseOptions: { modelAssetPath: "/models/pose_landmarker_full.task", delegate },
         runningMode: "VIDEO",
+        // One pose, as originally: MediaPipe keeps tracking the person it found. numPoses 2 plus
+        // the rejecting PoseSubjectGuard dropped every ambiguous frame and, after the first lock,
+        // every frame once the person had moved or rescaled (it never re-locked).
         numPoses: 1,
         minPoseDetectionConfidence: 0.5,
         minPosePresenceConfidence: 0.5,
@@ -46,8 +49,7 @@ function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number): Pose
     if (!image || !world) return;
     // Copy: the result is only valid inside this callback.
     frame = {
-      t,
-      aspect,
+      t, aspect,
       image: image.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
       world: world.map((p) => ({ x: p.x, y: p.y, z: p.z, visibility: p.visibility })),
     };
@@ -59,11 +61,23 @@ function detect(model: PoseLandmarker, video: HTMLVideoElement, t: number): Pose
 
 export type CameraStatus = "idle" | "loading" | "running" | "error";
 
+/** Local processing telemetry only; no video, coordinates, or patient identifiers. */
+export interface CameraDiagnostics {
+  fps: number;
+  detectedRatio: number;
+  inferenceMs: number;
+  processingMs: number;
+  width: number;
+  height: number;
+}
+
+
 /** Camera -> pose model -> smoothing -> onFrame, about 30 times a second. */
 export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const [status, setStatus] = useState<CameraStatus>("idle");
   const [error, setError] = useState<string | null>(null);
+  const [diagnostics, setDiagnostics] = useState<CameraDiagnostics | null>(null);
   const onFrameRef = useRef(onFrame);
   const stream = useRef<MediaStream | null>(null);
   const raf = useRef<number | null>(null);
@@ -92,6 +106,7 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
       stop();
       const id = run.current;
       setError(null);
+      setDiagnostics(null);
       setStatus("loading");
       try {
         if (!navigator.mediaDevices?.getUserMedia) {
@@ -103,15 +118,31 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
             // 4:3 uses the whole sensor (16:9 crops the top and bottom off), so more of the body fits (approved 3 Dec).
             video: { facingMode, aspectRatio: { ideal: 4 / 3 }, width: { ideal: 1280 }, height: { ideal: 960 }, frameRate: { ideal: 30 } },
             audio: false,
+          }).then((media) => {
+            // Claim the stream immediately, even while the model is still loading.
+            // A failed model load, stop or newer start must not leak a late camera stream.
+            if (id !== run.current) {
+              media.getTracks().forEach((track) => track.stop());
+              return null;
+            }
+            stream.current = media;
+            return media;
           }),
         ]);
-        if (id !== run.current || !videoRef.current) {
-          media.getTracks().forEach((t) => t.stop());
+        if (id !== run.current || !media) return;
+        if (!videoRef.current) {
+          stop();
           return;
         }
-        stream.current = media;
         await widestZoom(media);
+        // Zoom constraints are asynchronous; an older start must not attach its
+        // stopped stream to the video element owned by a newer session.
+        if (id !== run.current) return;
         const video = videoRef.current;
+        if (!video) {
+          stop();
+          return;
+        }
         video.srcObject = media;
         video.muted = true;
         video.playsInline = true;
@@ -120,13 +151,46 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
         smoother.current.reset();
         setStatus("running");
         let lastVideoTime = -1;
+        let windowStart = performance.now();
+        let frames = 0, detected = 0, inferenceTotal = 0, processingTotal = 0;
         const tick = () => {
-          if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
-            lastVideoTime = video.currentTime;
-            const raw = detect(model, video, performance.now());
-            onFrameRef.current(raw ? smoother.current.apply(raw) : null);
+          if (id !== run.current) return;
+          try {
+            if (video.readyState >= 2 && video.currentTime !== lastVideoTime) {
+              lastVideoTime = video.currentTime;
+              const began = performance.now();
+              const raw = detect(model, video, began);
+              const inferenceDone = performance.now();
+              onFrameRef.current(raw ? smoother.current.apply(raw) : null);
+              const done = performance.now();
+              if (id !== run.current) return;
+              frames++;
+              if (raw) detected++;
+              inferenceTotal += inferenceDone - began;
+              processingTotal += done - began;
+              const elapsed = done - windowStart;
+              if (elapsed >= 1000) {
+                setDiagnostics({
+                  fps: frames * 1000 / elapsed,
+                  detectedRatio: detected / frames,
+                  inferenceMs: inferenceTotal / frames,
+                  processingMs: processingTotal / frames,
+                  width: video.videoWidth, height: video.videoHeight,
+                });
+                frames = detected = inferenceTotal = processingTotal = 0;
+                windowStart = done;
+              }
+            }
+            // onFrame can synchronously stop or restart the session.
+            if (id === run.current) raf.current = requestAnimationFrame(tick);
+          } catch (e) {
+            // Inference errors happen outside the start() promise. Stop the
+            // stream and report an error instead of leaving a frozen camera.
+            if (id !== run.current) return;
+            stop();
+            setError(e instanceof Error ? e.message : "Camera tracking stopped unexpectedly. Please restart the camera.");
+            setStatus("error");
           }
-          raf.current = requestAnimationFrame(tick);
         };
         raf.current = requestAnimationFrame(tick);
       } catch (e) {
@@ -145,7 +209,7 @@ export function useCamera(onFrame: (frame: PoseFrame | null) => void) {
     [stop],
   );
 
-  return { videoRef, status, error, start, stop };
+  return { videoRef, status, error, start, stop, diagnostics };
 }
 
 /* ------------------------------- Drawing -------------------------------- */

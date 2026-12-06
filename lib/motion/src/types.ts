@@ -98,6 +98,13 @@ export interface RepRule {
   minRepMs?: number;
   /** Time the end position must be held for the rep to be "full". Default 0. */
   holdMs?: number;
+  /**
+   * Personal resting value, metric units (default 0 = off). When the metric rests steadily (1 s
+   * within 8 units) short of `rest`, the start/return thresholds follow that resting value, by
+   * at most this much. `target`, `full` and `partial` stay absolute. For metrics whose standing
+   * value depends on the pose model's depth estimate (front-view squat knee in 3D).
+   */
+  restAdapt?: number;
 }
 
 export interface HoldRule {
