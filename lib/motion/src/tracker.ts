@@ -166,7 +166,8 @@ export function inBox(f: PoseFrame, position: Position, slack = 0, framing: Fram
   const b = boxFor(position);
   return (framing === "upper" ? UPPER_POINTS : BOX_POINTS[position]).every((i) => {
     const p = f.image[i];
-    return !!p && p.x >= b.x0 - slack && p.x <= b.x1 + slack && p.y >= b.y0 - slack && p.y <= b.y1 + slack;
+    return !!p && Number.isFinite(p.visibility ?? 1) && (p.visibility ?? 1) >= 0.2 &&
+      p.x >= b.x0 - slack && p.x <= b.x1 + slack && p.y >= b.y0 - slack && p.y <= b.y1 + slack;
   });
 }
 
@@ -346,6 +347,8 @@ export class ExerciseTracker {
   private outSince: number | null = null;
   private hiddenSince: number | null = null;
   private hiddenFrames = 0;
+  private lastUsableT: number | null = null;
+  private interrupted = false;
 
   constructor(def: ExerciseDefinition, options: TrackerOptions = {}) {
     this.def = def;
@@ -384,16 +387,47 @@ export class ExerciseTracker {
     return m.side;
   }
 
+  /** Do not bridge an unobserved movement, hold or calibration interval. */
+  private interruptMeasurement(): void {
+    this.interrupted = true;
+    for (const m of this.machines) {
+      m.atPeakSince = null;
+      m.value = null;
+      m.faults.clear();
+    }
+    if (!this.baselineDone) {
+      this.baselineStart = null;
+      this.baselineSamples.clear();
+    }
+  }
+
+  private recoverMeasurement(t: number): void {
+    if (this.lastUsableT !== null && (t <= this.lastUsableT || t - this.lastUsableT > HOLD_DROPOUT_MS)) {
+      this.interruptMeasurement();
+      for (const m of this.machines) {
+        m.phase = "rest";
+        m.resetRep();
+        m.holdStart = null;
+        m.holdAccMs = 0;
+        m.holdDoneThisSegment = false;
+        m.restMeasures.clear();
+        m.progress = 0;
+      }
+    }
+  }
+
   update(f: PoseFrame): TrackerEvent[] {
     const events: TrackerEvent[] = [];
     if (this.firstT === null) this.firstT = f.t;
-    const dt = this.frames > 0 ? Math.min(f.t - this.lastT, 200) : 0;
+    let dt = this.frames > 0 ? Math.max(0, Math.min(f.t - this.lastT, 200)) : 0;
+    this.recoverMeasurement(f.t);
     this.lastT = f.t;
     this.frames++;
     this.ensureMachines(f);
 
     // Placement gate: whole body in the box, in the starting position.
     if (this.opts.placement && !this.stepPlacement(f, events)) {
+      this.interruptMeasurement();
       this.status = "placing";
       return events;
     }
@@ -408,6 +442,7 @@ export class ExerciseTracker {
     const seenNow = vis >= this.opts.minVisibility && this.missing.length === 0;
     // Persistence gate: a joint that drops out for a few frames doesn't stop tracking or trigger
     // "I can't see your ..."; those frames are skipped quietly.
+    if (!seenNow) this.interruptMeasurement();
     let visible = seenNow;
     if (seenNow) {
       this.hiddenSince = null;
@@ -447,9 +482,17 @@ export class ExerciseTracker {
       }
     }
     if (this.wrongView) {
+      this.interruptMeasurement();
       this.status = "wrong-view";
       return events;
     }
+
+    if (this.interrupted) {
+      dt = 0;
+      for (const m of this.machines) if (m.holdStart !== null) m.lastInZone = f.t;
+    }
+    this.interrupted = false;
+    this.lastUsableT = f.t;
 
     // Neutral baseline capture.
     if (!this.baselineDone) {
@@ -516,7 +559,12 @@ export class ExerciseTracker {
   private stepPlacement(f: PoseFrame, events: TrackerEvent[]): boolean {
     const pos = this.def.position;
     if (!this.placed) {
-      if (inBox(f, pos, 0, this.opts.framing) && inStartPosition(f, pos)) {
+      // The body box alone does not include all exercise joints (e.g. wrists).
+      // Require the joints for the selected side(s) before declaring setup ready.
+      const required = [...new Set(this.machines.flatMap(m => this.def.required(this.sideFor(m, f))))];
+      const ready = hiddenLandmarks(f, required).length === 0 &&
+        visibility(f, required) >= this.opts.minVisibility;
+      if (ready && inBox(f, pos, 0, this.opts.framing) && inStartPosition(f, pos)) {
         this.placeSince ??= f.t;
         if (f.t - this.placeSince >= PLACE_IN_MS) {
           this.placed = true;
